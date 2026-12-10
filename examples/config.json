@@ -1,0 +1,23 @@
+{
+  "player_backend": "mpv",
+  "music_quality": "exhigh",
+  "http_timeout": 15,
+  "mpg123_parameters": [],
+  "mpv_parameters": [],
+  "cache": false,
+  "show_lyrics": true,
+  "translation": true,
+  "page_length": 0,
+  "mouse_movement": false,
+  "notifier": false,
+  "osdlyrics": false,
+  "osdlyrics_font_size": 32,
+  "osdlyrics_geometry": "900x130+50%+90%",
+  "osdlyrics_on_top": true,
+  "download_dir": "",
+  "proxy": "",
+  "global_hotkeys": false,
+  "global_play_pause": "<ctrl><alt>p",
+  "global_next": "<ctrl><alt>j",
+  "global_previous": "<ctrl><alt>k"
+}

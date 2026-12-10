@@ -1,0 +1,7 @@
+0.4.2  2026-12-01
+    - Publish the Raku rewrite as Netease::MusicBox, retaining MusicBox::* APIs.
+    - Include CLI, daemon, QR login, terminal navigation, playback and lyrics.
+    - Add incremental terminal rendering and playback-following selection.
+    - Stop audio and the daemon when quitting the terminal interface.
+    - Separate board browsing from playback URL resolution, with DNS recovery.
+    - Cover storage, HTTP/proxies, playback and terminal behavior in 24 test files.

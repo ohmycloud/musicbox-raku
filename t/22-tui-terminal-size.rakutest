@@ -1,0 +1,53 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::TUI;
+
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+class Size {
+    has $.cols;
+    has $.rows;
+}
+class SizedUI is MusicBox::TUI {
+    has $.size is rw;
+    has Int $.reads is rw = 0;
+    method terminal-size() {
+        $!reads++;
+        $!size.throw if $!size ~~ Exception;
+        $!size
+    }
+}
+my $ui = SizedUI.new(:$config, :entry('bin/musicbox'.IO.absolute.Str));
+$ui.home;
+$ui.size = Size.new(:cols(176), :rows(34));
+ok $ui.refresh-size, 'valid terminal size accepted';
+is $ui.reads, 1, 'width and height come from one terminal query';
+my %before = $ui.render-frame;
+is %before<columns>, 176, 'wide window retained in frame';
+ok %before<x> > 20, 'wide window uses centered margins';
+
+for X::AdHoc.new(payload => 'ioctl failed'), Nil,
+    Size.new(:cols(0), :rows(34)), Size.new(:cols(176), :rows(0)),
+    Size.new(:cols(-1), :rows(34)), Size.new(:cols('bad'), :rows(34)) -> $failed {
+    $ui.size = $failed;
+    ok !$ui.refresh-size, 'failed or invalid terminal query rejected';
+    $ui.finish-work({error => 'Failed to open file /test/cookie.txt: Too many open files'});
+    my %after = $ui.render-frame;
+    is-deeply [%after<columns>, %after<height>, %after<x>, %after<width>, %after<list-top>],
+        [%before<columns>, %before<height>, %before<x>, %before<width>, %before<list-top>],
+        'error and failed size query preserve the complete layout geometry';
+    is-deeply %after<rows>[%after<list-top>], %before<rows>[%before<list-top>],
+        'menu text and tracking arrow do not move on error';
+    is %after<rows>[%after<footer>][0]<x>, %before<x>, 'error stays aligned with the existing content margin';
+}
+$ui.size = Size.new(:cols(60), :rows(18));
+ok $ui.refresh-size, 'real resize still accepted after failures';
+my %small = $ui.render-frame;
+is-deeply [%small<columns>, %small<height>], [60,18], 'both dimensions update together on a real resize';
+$ui.size = Size.new(:cols(1), :rows(1));
+ok $ui.refresh-size, 'valid 1x1 window remains supported';
+is $ui.render-frame<columns>, 1, 'small valid widths are not replaced by defaults';
+done-testing;

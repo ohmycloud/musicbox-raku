@@ -1,0 +1,79 @@
+use v6.d;
+use Test;
+use MusicBox::TUI::Layout;
+use MusicBox::Terminal;
+my %status = state => 'playing', mode => 'ordered', position => 8, length => 300, volume => 60,
+    song => {id => 2, name => '关于', artist => '记号士', album => '为时间做过的注解', quality => 'lossless', type => 'flac'},
+    lyric => {text => '于是你 关上了一盏灯', translation => '表演结束之后'};
+my @items = (1..24).map({ %(song_id => $_, song_name => "中文歌曲 $_", artist => '歌手', album_name => '专辑') });
+my %large = frame(110,34, :%status, :@items, :kind<songs>, :title<我的歌单>, :index(1));
+ok %large<x> >= 10, 'wide terminals have generous centered margins';
+is %large<page-size>, 10, 'default list has ten rows like Python layout';
+is %large<list-top>, 9, 'playback and list have distinct vertical sections';
+sub spans(%frame) { gather for %frame<rows>.List -> @row { take $_ for @row } }
+my @all = spans(%large);
+ok @all.first({ .<text>.contains('LOSSLESS FLAC') }), 'audio quality displayed';
+ok @all.first({ .<text>.contains('00:08 / 05:00') }), 'clock uses minutes and seconds';
+ok @all.first({ .<text> eq '于是你 关上了一盏灯' && .<role> eq 'lyric' }), 'current lyric has its own accent row';
+ok @all.first({ .<text> eq '表演结束之后' && .<role> eq 'muted' }), 'translation occupies a separate quieter row';
+ok !@all.first({ .<text>.starts-with('● ') }), 'song titles have no redundant playback dot';
+ok %large<rows>[%large<list-top> + 1].map({ .<role> eq 'selected' }).all, 'selected title and metadata share highlight';
+for 'playing', 'paused' -> $state {
+    my %active = frame(110,34, :status(%(|%status, :$state)), :@items, :notice('正在播放'));
+    ok %active<rows>[%active<footer>].elems == 0 && %active<rows>[32].elems == 0,
+        "$state hides notices, shortcut hints and pagination";
+}
+my %prompt = frame(110,34, :%status, :prompt<search>, :input('记号士'));
+ok %prompt<rows>[%prompt<footer>].first({ .<text> eq '搜索 › 记号士' }), 'input remains visible during playback';
+for 'menu', 'charts', 'playlists', 'albums', 'artists', 'artist-info', 'radios', 'categories', 'songs', 'lyrics', 'text' -> $kind {
+    for 'stopped', 'paused' -> $state {
+        # Stopped players may retain metadata and lyrics from their last song.
+        my %idle = frame(110,34, :$kind, :@items, :status(%(|%status, :$state)), :notice('已停止'));
+        ok (^6).map({ %idle<rows>[$_].elems == 0 }).all &&
+            %idle<rows>[%idle<footer>].elems == 0 && %idle<rows>[32].elems == 0,
+            "$kind hides both status areas when $state, even with retained song metadata";
+    }
+}
+my %idle = frame(110,34, :notice('已停止'));
+ok (^6).map({ %idle<rows>[$_].elems == 0 }).all &&
+    %idle<rows>[%idle<footer>].elems == 0 && %idle<rows>[32].elems == 0,
+    'initial empty status renders no idle branding or status bars';
+my %idle-prompt = frame(110,34, :prompt<search>, :input('记号士'));
+ok %idle-prompt<rows>[%idle-prompt<footer>].first({ .<text> eq '搜索 › 记号士' }),
+    'input remains visible without playback';
+my %failed = frame(110,34, :status({state => 'stopped'}), :error('音频后端退出'));
+ok %failed<rows>[%failed<footer>].first({ .<text>.contains('音频后端退出') }),
+    'backend playback failure remains visible when the player stops';
+my %page2 = frame(110,34, :@items, :kind<songs>, :index(12));
+ok %page2<rows>[%page2<list-top>][0]<text>.contains('11.'), 'rendered list uses same page offsets as navigation';
+is geometry(110,34,:page-length(4))<page-size>, 4, 'explicit page size honored';
+is geometry(110,34,:left-ratio(5),:right-ratio(5))<x>, 22, 'legacy margins honored';
+for [160,42], [110,34], [80,24], [60,18], [32,10], [18,5], [1,1] -> @size {
+    my %f = frame(|@size, :%status, :@items, :kind<songs>, :notice('正在加载…'));
+    ok %f<rows>.elems == @size[1] && spans(%f).map({ .<x> >= 0 && .<x> + cell-width(.<text>) < @size[0] }).all,
+        "all content stays in bounds at {@size.join('x')}";
+    my $overlap = False;
+    for %f<rows>.List -> @row {
+        my $edge = 0;
+        for @row.sort(*.<x>) -> %s {
+            $overlap = True if %s<x> < $edge;
+            $edge = %s<x> + cell-width(%s<text>);
+        }
+    }
+    ok !$overlap, "spans do not overlap at {@size.join('x')}";
+}
+is clipped('中文歌曲', 5), '中文…', 'long Chinese title clipped without splitting a cell';
+is clock-text(3608), '1:00:08', 'hour-long recordings use a proper clock';
+my $code = qr-ascii('https://music.163.com/login?codekey=layout-fixture');
+my @qr = $code.lines.map({ %(name => $_) });
+my %qr = frame(100,40, :kind<qr>, :items(@qr));
+is-deeply spans(%qr).grep(*.<role> eq 'qr').map(*.<text>).Array, $code.lines.Array,
+    'centered QR preserves every module and quiet-zone space';
+my %small-qr = frame(20,10, :kind<qr>, :items(@qr));
+ok !spans(%small-qr).first(*.<role> eq 'qr'), 'small terminal never shows a clipped unscannable QR';
+ok spans(%small-qr).first({ .<text>.contains('窗口') }), 'small QR view explains resizing';
+my %empty = frame(80,24);
+ok spans(%empty).first({ .<text> eq '暂无内容' }), 'empty lists retain an explanatory message';
+is role-color('selected'), '80 on_default', 'default selection keeps terminal background';
+is role-color('selected', {pair2 => [231,24]}), '231 on_24', 'custom theme overrides built-in palette';
+done-testing;

@@ -1,0 +1,100 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::Player;
+use MusicBox::Store;
+use NeteaseMusic;
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+$config.values<playing_volume> = 37;
+is MusicBox::Store.new(:$config).read<player_info><playing_volume>, 37, 'new database uses configured initial volume';
+my $p = MusicBox::Player.new(:$config);
+$p.set-queue([{song_id => 1}, {song_id => 2}, {song_id => 1}], :index(2));
+$p.remove(0);
+is-deeply $p.ids, ['2', '1'], 'remove only the selected occurrence';
+is $p.info<idx>, 1, 'removal before current adjusts its index';
+$p.shuffle;
+is $p.current<song_id>, 1, 'shuffle retains the selected occurrence';
+is-deeply $p.ids.sort.Array, ['1', '2'], 'shuffle retains all songs';
+$p.remove($p.info<idx>);
+is $p.current<song_id>, 2, 'removing the last current item selects remaining item';
+$p.remove(0);
+is $p.status<queue_size>, 0, 'last removal leaves valid empty queue';
+throws-like { $p.remove(0) }, Exception, 'empty queue removal rejected';
+$p.timer(.04);
+await Promise.in(.06);
+$p.pulse;
+is $p.status<timer_remaining>, 0, 'background pulse expires timer';
+ok !$p.timer(0)<active>, 'zero cancels timer';
+throws-like { $p.timer(-1) }, Exception, 'negative timer rejected';
+$config.values<translation> = False;
+$p.install-lyrics('[00:00]原文', '[00:00]translation');
+is $p.status<lyric><translation>, '', 'translation preference applies to timeline';
+
+class PagedAPI is NeteaseMusic {
+    has @.offsets;
+    has Bool $.repeat is rw = False;
+    method request(Str $path, %params = {}) {
+        return { artists => [{id => 9, name => 'artist'},] } if $path eq '/weapi/artist/top';
+        @!offsets.push(%params<offset>);
+        my $offset = $!repeat ?? 0 !! %params<offset>;
+        { programs => [{mainSong => {id => $offset + 1}},], |($!repeat ?? () !! (more => $offset == 0,)) }
+    }
+}
+my $api = PagedAPI.new(:$config);
+is $api.top-artists[0]<id>, 9, 'top artists available';
+is-deeply $api.programs(9).map(*.<id>).Array, [1,501], 'all DJ program pages loaded';
+is-deeply $api.offsets, [0,500], 'service offsets advance by page size';
+my $repeat = PagedAPI.new(:$config, :repeat);
+is $repeat.programs(9).elems, 1, 'repeated DJ page terminates safely';
+
+class FMAPI is NeteaseMusic {
+    has Promise $.gate is rw = Promise.kept(True);
+    has Bool $.fail is rw = False;
+    method fm() { await $!gate; die 'offline test' if $!fail; [{song_id => 3}, {song_id => 4}] }
+    method songs(@input, |) { @input.Array }
+}
+class FMPlayer is MusicBox::Player {
+    has @.played;
+    method play(Int :$index = -1, |) { self.info<idx> = $index; @!played.push($index); self.status }
+}
+my $fm-api = FMAPI.new(:$config);
+my $fm = FMPlayer.new(:$config, :api($fm-api));
+my $received = Channel.new;
+my $tap = $fm.events.Supply.tap(-> %event { $received.send(%event) });
+LEAVE $tap.close if $tap.defined;
+sub take-event() {
+    my $pending = start { $received.receive };
+    await Promise.anyof($pending, Promise.in(3));
+    die 'FM worker timed out' if $pending.status ~~ Planned;
+    $pending.result
+}
+$fm.set-queue([{song_id => 1}, {song_id => 2}], :index(1), :type<fm>);
+$fm.mode('single-loop');
+$fm.next(1, :eof);
+ok $fm.status<fm_loading>, 'FM fetches next batch even in single-loop mode';
+$fm.event(take-event());
+is-deeply $fm.ids, ['1','2','3','4'], 'FM appends batch in order';
+is $fm.info<idx>, 2, 'FM starts first new song';
+is $fm.played.elems, 1, 'FM completion starts once';
+$fm-api.gate = Promise.new;
+$fm.info<idx> = 3;
+$fm.next;
+$fm.stop;
+$fm-api.gate.keep(True);
+$fm.event(take-event());
+is $fm.played.elems, 1, 'stop discards late FM completion';
+is $fm.ids.elems, 4, 'cancelled FM result does not modify queue';
+$fm-api.fail = True;
+$fm.next;
+$fm.event(take-event());
+is $fm.status<background_error>, 'offline test', 'FM network failure is reported';
+ok !$fm.status<fm_loading>, 'failed FM fetch is retryable';
+$fm-api.fail = False;
+$fm.next;
+$fm.event(take-event());
+is $fm.played.elems, 2, 'FM can resume after a failed fetch';
+$fm.shutdown;
+done-testing;

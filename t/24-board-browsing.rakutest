@@ -1,0 +1,107 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::HTTP;
+use MusicBox::TUI;
+use NeteaseMusic;
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+my $dns = MusicBox::HTTP::DNSFailure.new(:type<network_error>,
+    :message('服务器域名解析失败，请检查网络或 DNS 后重试'));
+ok dns-failure($dns), 'HTTP preserves DNS classification after translating the error';
+
+my Bool $offline = False;
+my Int $board = 1;
+my @calls;
+my $api = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+    @calls.push($url);
+    if $url.contains('/eapi/') && $offline { $dns.throw }
+    if $url.ends-with('/playlist/detail') {
+        {code => 200, playlist => {trackIds => [{id => $board * 10}, {id => $board * 10 + 1}]}}
+    } elsif $url.ends-with('/song/detail') {
+        {songs => [
+            {id => $board * 10 + 1, name => '第二首', ar => [{name => '乙'},], al => {name => '专辑乙'}, dt => 250000},
+            {id => $board * 10, name => "榜单 $board 歌曲", ar => [{name => '甲'},], al => {name => '专辑甲'}, dt => 200000}
+        ]}
+    } elsif $url.contains('/player/url/') {
+        {data => [{id => $board * 10, url => "https://media/{$board * 10}"},
+            {id => $board * 10 + 1, url => "https://media/{$board * 10 + 1}"}]}
+    } else { die "Unexpected request: $url" }
+}));
+class Browser is MusicBox::TUI {
+    has %.viewed;
+    has %.sent;
+    method view(Str $title, Str $kind, @items, |) {
+        %!viewed = :$title, :$kind, items => @items.Array;
+        callsame
+    }
+    method work(&job) {
+        my %result = job();
+        self.view(%result<title>, %result<kind>, %result<items>) if %result<items>:exists;
+    }
+    method command(Str $method, %params = {}, |) { %!sent = :$method, :%params }
+}
+my $ui = Browser.new(:$config, :$api, :entry('bin/musicbox'.IO.absolute.Str));
+my @playing = $api.songs([10, 11]).List;
+is @playing[0]<mp3_url>, 'https://media/10', 'playback still resolves song URLs';
+$ui.update-status({state => 'playing', song => {id => 10, name => '正在播放'}, position => 42, length => 200});
+$offline = True;
+@calls = ();
+$ui.view('排行榜', 'charts', [{id => 1, name => '榜单一'}, {id => 2, name => '榜单二'}]);
+$ui.activate;
+is-deeply $ui.viewed<items>.map(*.<song_id>).Array, [10, 11], 'first board opens despite interface host DNS failure';
+$ui.key('h'); $ui.key('j'); $board = 2;
+$ui.activate;
+is $ui.viewed<title>, '榜单二', 'returning and opening another board changes the view';
+is-deeply $ui.viewed<items>.map(*.<song_id>).Array, [20, 21], 'new board preserves service song order';
+is $ui.viewed<items>[0]<artist>, '甲', 'metadata-only browsing retains artist';
+is $ui.viewed<items>[0]<album_name>, '专辑甲', 'metadata-only browsing retains album';
+is $ui.viewed<items>[0]<duration>, 200, 'metadata-only browsing retains duration';
+is $ui.viewed<items>[0]<mp3_url>, '', 'browsing defers playback URLs';
+is @calls.grep(*.contains('/player/url/')).elems, 0, 'neither board requests streaming URLs while browsing';
+is @calls.grep(*.contains('/weapi/v6/playlist/detail')).elems, 2, 'both board reads use web fallback after DNS failure';
+is $ui.status<state>, 'playing', 'opening a new board preserves playback state';
+is $ui.status<song><id>, 10, 'browsing another board preserves the playing song';
+is $ui.status<position>, 42, 'browsing does not reset playback position';
+$ui.activate;
+is $ui.sent<method>, 'player.play', 'selecting metadata-only song still requests playback';
+is-deeply $ui.sent<params><songs>, [20, 21], 'playback sends IDs to daemon for URL resolution';
+
+my $before = @calls.elems;
+$config.values<music_quality> = 'hires';
+$api.playlist-songs(2, :!resolve-urls);
+is @calls.elems, $before, 'metadata cache is independent of playback quality';
+throws-like { $api.playlist-songs(2) }, MusicBox::HTTP::DNSFailure,
+    'URL-bearing requests cannot reuse metadata cache as playable songs';
+is $api.playlist-songs(2, :!resolve-urls)[0]<song_id>, 20,
+    'failed URL lookup leaves browsable metadata cached';
+$offline = False;
+is $api.playlist-songs(2)[0]<mp3_url>, 'https://media/20', 'playable cache fills separately after recovery';
+is $api.playlist-songs(2, :!resolve-urls)[0]<mp3_url>, '', 'URL cache does not alter metadata-only results';
+
+for 'certificate verify failed', 'HTTP 403', 'connection reset after upload' -> $message {
+    my @sent;
+    my $broken = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+        @sent.push($url);
+        die $message
+    }));
+    throws-like { $broken.playlist(3) }, Exception, :$message,
+        'non-DNS playlist failure propagates';
+    is @sent.elems, 1, 'non-DNS playlist failure does not invoke web fallback';
+}
+my @unavailable;
+my $broken = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+    @unavailable.push($url);
+    $url.contains('/eapi/') ?? $dns.throw !! die 'web service unavailable'
+}));
+throws-like { $broken.playlist(3) }, Exception, message => 'web service unavailable',
+    'fallback failure stays visible instead of returning an empty playlist';
+is @unavailable.elems, 2, 'read fallback is bounded to one alternate request';
+my $unavailable-api = NeteaseMusic.new(:$config, :transport(-> | {
+    {code => 401, message => '需要登录'}
+}));
+throws-like { $unavailable-api.playlist(3) }, Exception, message => '无法读取歌单，请稍后重试',
+    'API denial remains a failure';
+done-testing;

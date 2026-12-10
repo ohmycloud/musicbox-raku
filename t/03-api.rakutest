@@ -1,0 +1,66 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use lib 't/lib';
+use TestSupport;
+use NeteaseMusic;
+use NeteaseMusic::Encrypt;
+use MusicBox::Store;
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+my @calls;
+my $response = {};
+my $api = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+    @calls.push({ :$method, :$url, body => %body, headers => %headers });
+    $response
+}));
+$response = { data => { unikey => 'test-key' } };
+is $api.login-key, 'test-key', 'QR nested key';
+is $api.cookies.load.value('deviceId').chars, 52, 'device ID persisted';
+my $device = $api.device-id;
+my $again = NeteaseMusic.new(:$config, :transport(-> | { { code => 801 } }));
+is $again.device-id, $device, 'split flow device identity stable';
+is $again.login-check('test-key')<code>, 801, 'QR waiting status';
+$response = { code => 200, playlist => { trackIds => [{ id => 3 }, { id => 1 }] } };
+is-deeply $api.playlist(7), [{ id => 3 }, { id => 1 }], 'playlist preserves service order';
+like @calls[*-1]<url>, / '/eapi/v6/playlist/detail' $/, 'current EAPI playlist endpoint';
+$response = { lrc => { lyric => '[00:01]Hello' } };
+is $api.lyrics(7)<lrc><lyric>, '[00:01]Hello', 'lyrics response';
+like @calls[*-1]<url>, / '/eapi/song/lyric/v1' $/, 'current lyric endpoint';
+is quality-level('3'), 'lossless', 'numeric quality';
+is quality-level('hires'), 'hires', 'named quality';
+throws-like { quality-level('vivid') }, Exception, 'unsupported quality rejected';
+is form-encode({a => '中文 a+b&c'}), 'a=%E4%B8%AD%E6%96%87+a%2Bb%26c', 'form encodes UTF-8 bytes';
+my %song = normalize-song({ id => 1, name => '歌', ar => [{ name => '甲' }, { name => '乙' }], al => { id => 2, name => '专辑' }, dt => 123000 },
+    { url => 'https://media/song.flac', level => 'lossless', freeTrialInfo => { start => 0 }, time => 30000 });
+is %song<artist>, '甲, 乙', 'artist normalization';
+is %song<duration>, 123, 'catalog milliseconds to seconds';
+is %song<media_duration>, 30, 'trial duration preserved';
+ok %song<free_trial>, 'trial flag preserved';
+$response = { songs => [{ id => 7, name => '七' }, { id => 3, name => '三' }] };
+is-deeply $api.details([7, 3]).map(*.<id>).Array, [7, 3], 'detail batches produce a flat song list';
+class DetailCapture is NeteaseMusic {
+    has %.sent;
+    method request(Str $path, %params = {}) { %!sent = %params; { songs => [] } }
+}
+my $capture = DetailCapture.new(:$config);
+$capture.details([7, 3]);
+is-deeply from-json($capture.sent<c>), [{ id => 7 }, { id => 3 }], 'detail request serializes ID hashes instead of Blocks';
+my $song-api = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+    $url.contains('/song/detail')
+        ?? { songs => [{ id => 3, name => '三' }, { id => 7, name => '七' }] }
+        !! { data => [{ id => 7, url => 'https://media/7' }, { id => 3, url => 'https://media/3' }] }
+}));
+my @songs = $song-api.songs([7, 3]).List;
+is-deeply @songs.map(*.<song_id>).Array, [7, 3], 'song order follows requested IDs';
+is-deeply @songs.map(*.<mp3_url>).Array, ['https://media/7', 'https://media/3'], 'URLs matched by ID';
+my $login-api = NeteaseMusic.new(:$config, :transport(-> $method, $url, %body, %headers {
+    $url.contains('/client/login')
+        ?? { code => 803, cookie => 'MUSIC_U=test-session; __csrf=test-csrf' }
+        !! { code => 200, account => { id => 42 }, profile => { nickname => '测试用户' } }
+}));
+is $login-api.login-check('confirmed-key')<code>, 803, 'confirmed QR login completes';
+is $login-api.cookies.load.value('MUSIC_U'), 'test-session', 'login cookie stored';
+is MusicBox::Store.new(:$config).read<user><nickname>, '测试用户', 'account identity stored after login';
+done-testing;

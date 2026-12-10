@@ -1,0 +1,37 @@
+use v6.d;
+use Test;
+use MusicBox::TUI::Polling;
+
+my %playing = state => 'playing', song => { id => 7, name => '测试歌曲' }, position => 12;
+is-deeply status-result(-> { %playing }), { poll => %playing }, 'successful status poll preserves data';
+is-deeply status-result(-> { die 'daemon 响应超时' }), { poll-error => True },
+    'timeout produces a retry event without an empty status';
+is-deeply status-result(-> { Nil }), { poll-error => True }, 'Nil response is handled safely';
+is-deeply status-result(-> { [] }), { poll-error => True }, 'non-object status is rejected';
+is-deeply status-result(-> { {} }), { poll-error => True }, 'missing status is rejected';
+is-deeply status-result(-> { %playing }), { poll => %playing }, 'status polling recovers after failure';
+
+is-deeply login-result(-> { { code => 803 } }), { login-status => 803 }, 'successful login poll';
+is-deeply login-result(-> { die 'network unavailable' }), { login-status => 0 }, 'login exception remains retryable';
+is-deeply login-result(-> { Nil }), { login-status => 0 }, 'Nil login response is handled safely';
+is-deeply login-result(-> { { code => 802 } }), { login-status => 802 }, 'login polling recovers after failure';
+is-deeply command-result(-> { %playing })<command-status>, %playing,
+    'play command preserves its returned status for immediate display';
+ok !(command-result(-> { {volume => 30} })<command-status>:exists),
+    'non-status command responses cannot replace playback state';
+throws-like { command-result(-> { die '播放失败测试' }) }, Exception,
+    message => /'播放失败测试'/, 'command failures reach the worker error handler';
+
+# A warning emitted on a worker thread would corrupt the full-screen display.
+my $errors = 't-poll-errors-' ~ $*PID ~ '.tmp';
+LEAVE { $errors.IO.unlink if $errors.defined && $errors.IO.e }
+my $capture = $errors.IO.open(:w);
+{
+    temp $*ERR = $capture;
+    my @jobs = (^8).map({ start { status-result(-> { die 'temporary timeout' }) } });
+    my @results = await @jobs;
+    ok so(@results.map(*.<poll-error>).all), 'concurrent failed polls still deliver completion events';
+}
+$capture.close;
+is $errors.IO.slurp, '', 'failed worker polls emit no hash-initializer warnings';
+done-testing;

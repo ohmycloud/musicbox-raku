@@ -1,0 +1,154 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::TUI;
+use Terminal::Print::DecodedInput;
+use NeteaseMusic;
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+class UIAPI is NeteaseMusic {
+    method top-artists(|) { [{id => 9, name => '歌手'},] }
+    method artists(Int $id) { [{song_id => 3, song_name => '热门歌'},] }
+    method artist-albums(Int $id) { [{id => 8, name => '歌手专辑'},] }
+    method album(Int $id) { [{song_id => 4, song_name => '专辑歌曲'},] }
+    method songs(@input, |) { @input.Array }
+    method comments(Int $id, |) {
+        { hotComments => [{likedCount => 12, user => {nickname => '甲'}, content => '热评'},],
+          comments => [{likedCount => 2, user => {nickname => '乙'}, content => '新评'},] }
+    }
+}
+class HeadlessUI is MusicBox::TUI {
+    has %.viewed;
+    has %.commanded;
+    method view(Str $title, Str $kind, @items, |options) {
+        %!viewed = :$title, :$kind, items => @items.Array;
+        callsame;
+    }
+    method work(&job) {
+        my %r = job();
+        self.view(%r<title>, %r<kind>, %r<items>) if %r<items>:exists;
+    }
+    method command(Str $method, %params = {}) { %!commanded = :$method, :%params }
+}
+my $ui = HeadlessUI.new(:$config, :entry('bin/musicbox'.IO.absolute.Str), :api(UIAPI.new(:$config)));
+$ui.action('artists');
+is $ui.viewed<items>[0]<name>, '歌手', 'popular artists menu loads artists';
+$ui.activate;
+is $ui.viewed<kind>, 'artist-info', 'artist offers hot songs and albums';
+$ui.key('j'); $ui.activate;
+is $ui.viewed<items>[0]<name>, '歌手专辑', 'artist albums reachable';
+$ui.activate;
+is $ui.viewed<items>[0]<song_name>, '专辑歌曲', 'album song navigation';
+$ui.key('o');
+is $ui.viewed<title>, '评论：专辑歌曲', 'comments reachable without replacing playback';
+is $ui.viewed<items>.elems, 2, 'both hot and recent comments shown';
+like $ui.viewed<items>[0]<name>, /'热评 12 ♥ 甲：热评'/, 'comment metadata rendered';
+$ui.view('test', 'songs', [{song_id => 1}, {song_id => 2}]);
+$ui.key('r'); $ui.key('S');
+# Activating the remaining list would require a daemon, so inspect the list by returning to it.
+$ui.view('next', 'text', []);
+$ui.key('h');
+is $ui.viewed<items>.elems, 1, 'local removal retained by history';
+is $ui.viewed<items>[0]<song_id>, 2, 'correct local song removed';
+$ui.key('.');
+is $ui.commanded<method>, 'player.fm-trash', 'FM trash targets daemon current song';
+# Imported key maps can omit newly introduced actions.
+my $partial = $root.add('partial'); $partial.mkdir;
+$partial.add('config.json').spurt('{"keymap":{"value":{"remove":"x"}}}');
+my $custom = MusicBox::Config.new(:home($partial));
+is $custom.get('keymap')<remove>, 'x', 'partial imported key map retains custom binding';
+is $custom.get('keymap')<comments>, 'o', 'partial key map gets new defaults';
+my $remapped = HeadlessUI.new(:config($custom), :entry('bin/musicbox'.IO.absolute.Str));
+$remapped.view('test', 'songs', [{song_id => 5}, {song_id => 6}]);
+$remapped.key('x'); $remapped.view('next', 'text', []); $remapped.key('h');
+is $remapped.viewed<items>[0]<song_id>, 6, 'custom removal binding dispatches action';
+$config.values<page_length> = 2;
+is $ui.page-size, 2, 'imported page length controls pagination';
+my @tracks = (1..6).map({ %(song_id => $_, song_name => "song $_") });
+$ui.view('test', 'songs', @tracks);
+$ui.key('PageDown'); $ui.key('o');
+is $ui.viewed<title>, '评论：song 3', 'page navigation uses configured length';
+$config.values<mouse_movement> = True;
+$ui.view('test', 'songs', @tracks);
+sub mouse-event(Str $escape) {
+    my $source = Supplier.new;
+    my $event;
+    my $tap = decoded-input-supply($source.Supply).tap({ $event = $_ });
+    $source.emit($_) for $escape.comb;
+    $tap.close;
+    $event
+}
+$ui.key(mouse-event("\e[<65;1;1M"));
+$ui.key('o');
+is $ui.viewed<title>, '评论：song 2', 'mouse wheel advances selection';
+$ui.view('test', 'songs', @tracks);
+$ui.key(mouse-event("\e[<0;11;" ~ ($ui.layout<list-top> + 2) ~ "M"));
+$ui.key('o');
+is $ui.viewed<title>, '评论：song 2', 'mouse click selects visible song';
+sub arrow($ui --> Str) {
+    my %frame = $ui.render-frame(110,34);
+    my @spans;
+    @spans.append($_.List) for %frame<rows>.List;
+    @spans.grep({ .<text>.starts-with('-> ') }).map(*.<text>).join
+}
+$ui.view('test', 'songs', @tracks);
+$ui.update-status({state => 'playing', song => {id => 5}, queue_index => 4});
+like arrow($ui), /'5.'/ , 'track change moves arrow onto the playing song across pages';
+$ui.key('k');
+$ui.update-status({state => 'playing', song => {id => 5}, queue_index => 4, position => 12});
+like arrow($ui), /'4.'/ , 'unchanged status polls preserve manual browsing';
+$ui.update-status({state => 'paused', song => {id => 5}, queue_index => 4});
+like arrow($ui), /'4.'/ , 'pausing does not reset manual selection';
+$ui.update-status({state => 'playing', song => {id => 2}, queue_index => 1});
+like arrow($ui), /'2.'/ , 'next or previous track resumes following';
+$ui.key('g'); $ui.view('comments', 'text', [{name => 'comment'},]);
+$ui.update-status({state => 'playing', song => {id => 4}, queue_index => 3});
+$ui.key('h');
+like arrow($ui), /'4.'/ , 'returning to a song list follows the current song instead of its saved cursor';
+$ui.view('another playlist', 'songs', [@tracks[0], @tracks[5]]);
+like arrow($ui), /'1.'/ , 'unrelated lists remain navigable when the playing song is absent';
+$ui.view('test', 'songs', @tracks);
+like arrow($ui), /'4.'/ , 'opening a matching song list immediately locates playback';
+$ui.view('当前队列', 'songs', [{song_id => 2}, {song_id => 2}, {song_id => 3}]);
+$ui.update-status({state => 'playing', song => {id => 2}, queue_index => 1});
+like arrow($ui), /'2.'/ , 'queue position distinguishes duplicate song IDs';
+$ui.update-status({state => 'playing', song => {id => 2}, queue_index => 0});
+like arrow($ui), /'1.'/ , 'advancing between duplicate IDs still moves the arrow';
+$ui.view('menu', 'menu', [{name => 'one'}, {name => 'two'}]); $ui.key('j');
+$ui.update-status({state => 'playing', song => {id => 3}, queue_index => 2});
+like arrow($ui), /'2.'/ , 'playback changes do not move cursors in non-song menus';
+$ui.update-status({state => 'stopped', song => {}});
+$ui.view('test', 'songs', @tracks); $ui.key('j');
+$ui.update-status({state => 'stopped', song => {}});
+like arrow($ui), /'2.'/ , 'empty stopped status leaves navigation intact';
+class DeferredPlaybackUI is MusicBox::TUI {
+    method work(&job) { } # Hold completion to inspect the loading frame.
+}
+sub frame-text($ui --> Str) {
+    my %frame = $ui.render-frame(110,34);
+    my @text;
+    for %frame<rows>.List -> @row { @text.append(@row.map(*.<text>)) }
+    @text.join("\n")
+}
+my $starting = DeferredPlaybackUI.new(:$config, :entry('bin/musicbox'.IO.absolute.Str));
+$starting.update-status({state => 'stopped', song => {}});
+$starting.view('test', 'songs', [{song_id => 7, song_name => '测试歌曲'},]);
+$starting.activate;
+like frame-text($starting), /'正在加载歌曲'/, 'selecting a song shows loading before the RPC completes';
+$starting.update-status({state => 'stopped', song => {}});
+like frame-text($starting), /'正在加载歌曲'/, 'old idle poll cannot hide an in-flight play request';
+$starting.finish-work({command-status => {state => 'playing', song => {id => 7, name => '测试歌曲'},
+    position => 3, length => 90, lyric => {text => '播放歌词测试'}}});
+like frame-text($starting), /'00:03 / 01:30'/, 'play response immediately displays progress without another poll';
+like frame-text($starting), /'播放歌词测试'/, 'play response immediately restores lyrics';
+unlike frame-text($starting), /'正在加载歌曲'/, 'successful playback ends the loading display';
+$starting.update-status({state => 'stopped', song => {}});
+$starting.activate;
+$starting.finish-work({error => '歌曲没有可播放链接'});
+like frame-text($starting), /'歌曲没有可播放链接'/, 'play failure stays visible despite the hidden idle status bars';
+unlike frame-text($starting), /'正在加载歌曲'/, 'failed playback ends the loading display';
+$starting.finish-work({command-status => {state => 'playing', song => {id => 7, name => '测试歌曲'}}});
+unlike frame-text($starting), /'歌曲没有可播放链接'/, 'successful retry clears the previous error';
+done-testing;

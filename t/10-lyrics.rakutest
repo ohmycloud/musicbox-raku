@@ -1,0 +1,23 @@
+use v6.d;
+use Test;
+use MusicBox::Lyrics;
+
+my $lyrics = MusicBox::Lyrics.new.load(
+    "[ti:标题]\n[00:03.5][00:08.500]重复\n[00:01]开头\n[00:05]\n[01:02.03]末尾\n[00:99]错误",
+    "[00:01]Opening\n[00:03.50]Repeat");
+is-deeply $lyrics.lines.map(*.<time>).Array, [1, 3.5, 5, 8.5, 62.03], 'fractional and repeated timestamps are sorted';
+is $lyrics.at(0)<index>, -1, 'nothing highlighted before first timestamp';
+is $lyrics.at(1)<text>, '开头', 'exact timestamp';
+is $lyrics.at(3.5)<text>, '重复', 'line advances at boundary';
+is $lyrics.at(3.5)<translation>, 'Repeat', 'translation joined by timestamp';
+is $lyrics.at(5)<text>, '', 'empty line clears an instrumental gap';
+is $lyrics.at(9)<text>, '重复', 'repeated timestamp gets its own line';
+is $lyrics.at(2)<text>, '开头', 'seeking backwards selects earlier line';
+is $lyrics.at(999)<text>, '末尾', 'end keeps final line';
+my $offset = MusicBox::Lyrics.new.load("[offset:+500]\n[00:01]提前");
+is $offset.at(.5)<text>, '提前', 'positive LRC offset advances lyrics in milliseconds';
+my $empty = MusicBox::Lyrics.new.load('[ti:只有元数据]');
+is $empty.lines.elems, 0, 'metadata is not a timed lyric';
+is $empty.at(20)<text>, '', 'empty lyrics stay safe';
+is $lyrics.load('[00:02]替换').lines.elems, 1, 'loading a new track clears previous timeline';
+done-testing;

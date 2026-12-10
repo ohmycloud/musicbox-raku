@@ -1,0 +1,5 @@
+#!/usr/bin/env raku
+use v6.d;
+use lib $?FILE.IO.parent.parent.add('lib').Str;
+use MusicBox::CLI;
+exit run-cli(@*ARGS, :entry($?FILE.IO.absolute.Str));

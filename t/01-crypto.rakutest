@@ -1,0 +1,19 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use NeteaseMusic::Encrypt;
+my %f = from-json('t/fixtures/crypto.json'.IO.slurp);
+for %f<aes>.List -> %v { is aes(%v<text>, NONCE), %v<cipher>, "AES: {%v<text>.chars} graphemes" }
+is rsa(%f<secret>), %f<rsa>, 'raw RSA uses modular exponentiation';
+is encrypted-id('65766'), %f<id>, 'song ID digest';
+is anonymous-username(%f<device>), %f<anonymous>, 'anonymous device encoding';
+is wire-json(%f<payload>), %f<json>, 'JSON matches Python UTF-8/ASCII escapes';
+is-deeply encrypted-request(%f<payload>, :secret(%f<secret>)), %f<weapi>, 'WEAPI matches Python primitives';
+is-deeply eapi-encrypt('/api/test', %f<payload>), %f<eapi>, 'EAPI wire request matches Python';
+is-deeply eapi-response-decrypt(%f<response>), %f<payload>, 'EAPI binary response';
+is-deeply eapi-response-decrypt(%f<gzip-response>), %f<payload>, 'EAPI gzip inside encrypted response';
+throws-like { eapi-response-decrypt('00' x 16) }, Exception, 'invalid padding rejected';
+throws-like { unhex('ABC') }, Exception, 'odd hex rejected';
+is create-key().chars, 16, 'random secret length';
+isnt create-key(), create-key(), 'secrets vary';
+done-testing;

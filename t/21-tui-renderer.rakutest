@@ -1,0 +1,53 @@
+use v6.d;
+use Test;
+use MusicBox::TUI::Renderer;
+use MusicBox::TUI::Layout;
+use MusicBox::Terminal;
+
+sub span(Int $x, Str $text, Str $role = 'accent') { %( :$x, :$text, :$role ).item }
+my @before = span(2, '顺序播放  [━────] 00:08 / 05:00');
+my @after = span(2, '顺序播放  [━━───] 00:09 / 05:00');
+is-deeply row-updates(80, @before, @before), [], 'identical rows emit nothing';
+my @changes = row-updates(80, @before, @after).List;
+is @changes.elems, 2, 'progress tick updates only the bar tip and changed clock digit';
+is-deeply @changes.map(*.<text>).Array, ['━', '9'], 'unchanged bar, mode and duration are untouched';
+ok !@changes.first({ .<text>.trim eq '' }), 'normal progress ticks never blank the line';
+is-deeply row-updates(80, [span(0, '00:09')], [span(0, '00:10')]),
+    [span(3, '10')], 'clock rollover updates adjacent changed digits together';
+is-deeply row-updates(80, [span(3, 'long title')], [span(3, 'short')]),
+    [span(3, 'short'), span(8, '     ', 'text')], 'shorter text overwrites and clears only its old tail';
+is-deeply row-updates(80, [span(3, '歌词')], []),
+    [span(3, '    ', 'text')], 'hiding playback clears its previous cells without clearing a whole row';
+is-deeply row-updates(80, [span(2, '中文', 'text')], [span(2, 'a', 'text')]),
+    [span(2, 'a   ', 'text')], 'wide-to-narrow replacement clears both old wide glyphs';
+is-deeply row-updates(80, [span(2, '中', 'text')], [span(3, '中', 'text')]),
+    [span(2, ' 中', 'text')], 'moving a wide glyph never starts inside its continuation cell';
+is-deeply row-updates(80, [span(2, '中a')], [span(2, '中b')]),
+    [span(4, 'b')], 'unchanged wide glyph is skipped with correct terminal coordinates';
+is-deeply row-updates(80, [span(2, "e\x[301]")], [span(2, "e\x[302]")]),
+    [span(2, "e\x[302]")], 'combining graphemes are replaced as a whole';
+is-deeply row-updates(80, [span(2, '中')], [span(2, '中', 'selected')]),
+    [span(2, '中', 'selected')], 'color-only updates retain the complete wide glyph';
+is-deeply row-updates(10, [], [span(0, '  ▄  ', 'qr')]),
+    [span(0, '  ▄  ', 'qr')], 'QR quiet-zone spaces keep their white background';
+is-deeply row-updates(1, [], []), [], 'one-column terminal never wraps';
+is-deeply row-updates(8, [], [], :initial), [span(0, '       ', 'text')],
+    'initial blank rows paint the configured base background';
+is-deeply row-updates(8, [], [span(2, '━━')], :initial),
+    [span(0, '  ', 'text'), span(2, '━━'), span(4, '   ', 'text')],
+    'initial draw paints final content directly without a preliminary clearing pass';
+
+my %status = state => 'playing', position => 8, length => 300,
+    song => {id => 1, name => '歌曲'}, lyric => {text => '同一句歌词'};
+my %first = frame(110,34, :%status);
+%status<position> = 9;
+my %next = frame(110,34, :%status);
+my @painted;
+for ^34 -> $y {
+    my @updates = row-updates(110, %first<rows>[$y].List, %next<rows>[$y].List).List;
+    @painted.push($y) if @updates;
+    ok @updates.map({ .<x> >= 0 && .<x> + cell-width(.<text>) < 110 }).all,
+        "changed runs stay within terminal bounds on row $y";
+}
+is-deeply @painted, [%next<header> + 2], 'a playback tick only paints the progress row';
+done-testing;

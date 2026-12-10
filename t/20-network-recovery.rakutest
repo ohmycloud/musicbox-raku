@@ -1,0 +1,119 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::HTTP;
+use MusicBox::TUI;
+use MusicBox::Error;
+use NeteaseMusic;
+my $root = scratch;
+LEAVE remove-tree($root);
+temp %*ENV<MUSICBOX_RUNTIME_DIR> = $root.add('run').Str;
+my $config = test-config($root);
+my $dns = X::AdHoc.new(payload => "Failed to resolve host name 'interface.music.163.com' with family 0. Error: nodename nor servname provided");
+class ScriptClient {
+    has @.steps;
+    has @.sent;
+    method request(Str $method, Str $url, *%options) {
+        @!sent.push({ :$method, :$url, :%options });
+        my $result = @!steps.shift;
+        start { $result ~~ Exception ?? $result.throw !! $result }
+    }
+}
+class ScriptHTTP is MusicBox::HTTP {
+    has @.scripts;
+    has @.created;
+    method create-client(%environment) {
+        my @steps = @!scripts.shift.List;
+        my $client = ScriptClient.new(:@steps);
+        @!created.push($client);
+        $client
+    }
+}
+my $http = ScriptHTTP.new(:scripts([[$dns,], [{code => 200}, {code => 201}]]));
+my %r = await $http.request('POST', 'https://interface.music.163.com/eapi/read', :body({params => 'fixture'}));
+is %r<code>, 200, 'transient DNS failure retries successfully';
+is $http.created.elems, 2, 'DNS retry creates a fresh Cro client';
+is-deeply $http.created[1].sent[0]<options><body>, {params => 'fixture'}, 'retry preserves encrypted request body';
+is (await $http.request('GET', 'https://interface.music.163.com/again'))<code>, 201, 'recovered client remains reusable';
+is $http.created.elems, 2, 'successful request does not reset the client';
+my $down = ScriptHTTP.new(:scripts([[$dns,], [$dns,], [{code => 200},]]));
+throws-like { await $down.request('GET', 'https://interface.music.163.com/test') }, MusicBox::Error,
+    type => 'network_error', message => /'域名解析失败'/, 'persistent DNS failure has a concise network error';
+is $down.created.elems, 2, 'DNS attempts are bounded to two';
+is (await $down.request('GET', 'https://interface.music.163.com/test'))<code>, 200,
+    'a later request can recover after both attempts failed';
+for 'certificate verify failed', 'HTTP 403', 'connection reset after upload' -> $message {
+    my $problem = X::AdHoc.new(:payload($message));
+    my $failure = ScriptHTTP.new(:scripts([[$problem,], [{code => 200},]]));
+    throws-like { await $failure.request('POST', 'https://localhost/write') }, Exception,
+        :$message, "$message is not retried";
+    is $failure.created.elems, 1, 'non-DNS errors are not replayed';
+}
+
+class PlaylistAPI is NeteaseMusic {
+    has Int $.reads is rw = 0;
+    has Int $.resolved is rw = 0;
+    has Bool $.offline is rw = False;
+    method playlist(Int $id) {
+        $!reads++;
+        die 'DNS offline fixture' if $!offline;
+        [{id => $id},]
+    }
+    method songs(@ids, |) {
+        $!resolved++;
+        @ids.map({ %(song_id => .<id>, song_name => "歌单歌曲 {.<id>}") }).Array
+    }
+    method eapi(|) { {code => 200} }
+}
+my $api = PlaylistAPI.new(:$config);
+is $api.playlist-songs(7)[0]<song_id>, 7, 'first playlist visit loads songs';
+$api.offline = True;
+is $api.playlist-songs(7)[0]<song_id>, 7, 'reentry during DNS outage uses loaded playlist';
+is $api.reads, 1, 'reentry does not request playlist again';
+is $api.resolved, 1, 'reentry does not refetch details or playback URLs';
+my @copied = $api.playlist-songs(7).List;
+@copied[0]<song_name> = 'modified';
+is $api.playlist-songs(7)[0]<song_name>, '歌单歌曲 7', 'list edits cannot corrupt cached song data';
+throws-like { $api.playlist-songs(7, :refresh) }, Exception, 'explicit refresh actually retries the service';
+is $api.playlist-songs(7)[0]<song_id>, 7, 'failed refresh preserves the last successful cached result';
+$api.offline = False;
+$api.playlist-songs(7, :refresh);
+is $api.reads, 3, 'successful forced refresh fetches again';
+$config.values<music_quality> = 'hires';
+$api.playlist-songs(7);
+is $api.reads, 4, 'quality changes do not reuse URLs for a different quality';
+$api.logout;
+$api.playlist-songs(7);
+is $api.reads, 5, 'logout clears account-specific cached playlists';
+my $expired = PlaylistAPI.new(:$config, :playlist-cache-ttl(.01));
+$expired.playlist-songs(8);
+await Promise.in(.02);
+$expired.playlist-songs(8);
+is $expired.reads, 2, 'expired cache refetches rather than hiding playlist updates';
+my $failed = PlaylistAPI.new(:$config, :offline);
+throws-like { $failed.playlist-songs(9) }, Exception, 'first failed visit remains a failure';
+$failed.offline = False;
+is $failed.playlist-songs(9)[0]<song_id>, 9, 'failed first visit is not cached as an empty playlist';
+my $bounded = PlaylistAPI.new(:$config);
+$bounded.playlist-songs($_) for 1..6;
+$bounded.playlist-songs(1);
+is $bounded.reads, 7, 'oldest entry evicted after five playlists';
+class Browser is MusicBox::TUI {
+    has %.viewed;
+    method view(Str $title, Str $kind, @items, |) { %!viewed = :$title, :$kind, items => @items.Array; callsame }
+    method work(&job) { my %r = job(); self.view(%r<title>, %r<kind>, %r<items>) if %r<items>:exists }
+}
+my $browser-api = PlaylistAPI.new(:$config);
+my $ui = Browser.new(:$config, :api($browser-api), :entry('bin/musicbox'.IO.absolute.Str));
+$ui.status<state> = 'playing';
+$ui.view('我的歌单', 'playlists', [{id => 7, name => '测试歌单'},]);
+$ui.activate;
+is $ui.viewed<items>[0]<song_id>, 7, 'playlist opens in TUI';
+$ui.key('h'); $browser-api.offline = True; $ui.activate;
+is $ui.viewed<items>[0]<song_id>, 7, 'back and reenter works while DNS is unavailable';
+is $ui.status<state>, 'playing', 'browsing does not stop current audio';
+is $browser-api.reads, 1, 'TUI navigation uses the cached playlist API';
+$ui.key('h'); $browser-api.offline = False; $ui.key('R');
+is $browser-api.reads, 2, 'R in playlist list forces a fresh read';
+done-testing;

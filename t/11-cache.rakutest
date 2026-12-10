@@ -1,0 +1,119 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::Cache;
+use MusicBox::Player;
+use MusicBox::Store;
+use NeteaseMusic;
+
+class FakeAPI is NeteaseMusic {
+    has Int $.downloads is rw = 0;
+    has Bool $.fail-download is rw = False;
+    has Bool $.fail-lyrics is rw = False;
+    method download(Str $url, IO::Path $path) {
+        ++$!downloads;
+        await Promise.in(.1);
+        die 'simulated download failure' if $!fail-download;
+        $path.spurt('audio');
+    }
+    method songs(@ids, |) {
+        @ids.map({ %( song_id => .Int, song_name => "song-$_", mp3_url => 'https://media/test',
+            type => 'mp3', level => 'exhigh', expires => -1 ) }).Array
+    }
+    method lyrics(Int $id) {
+        die 'simulated lyrics failure' if $!fail-lyrics;
+        { code => 200, lrc => { lyric => '[00:00]测试歌词' }, tlyric => { lyric => '[00:00]Translation' } }
+    }
+}
+my $root = scratch;
+LEAVE remove-tree($root) if $root.defined;
+my $config = test-config($root);
+my $api = FakeAPI.new(:$config);
+my $cache = MusicBox::Cache.new(:$config, :$api);
+my %song = song_id => 1, song_name => 'one', mp3_url => 'https://media/test', level => 'exhigh', type => 'mp3', expires => -1;
+my $path = $cache.fetch(%song);
+is $path.slurp, 'audio', 'cache stores downloaded audio';
+is $cache.fetch(%song), $path, 'cache reused without a second download';
+is $api.downloads, 1, 'cached fetch avoids network';
+isnt $cache.path-for(%( |%song, level => 'lossless' )), $path, 'quality levels have separate cache files';
+my @jobs = (^4).map({ start { $cache.fetch(%( |%song, song_id => 2 )) } });
+await @jobs;
+is $api.downloads, 2, 'concurrent fetches download a track only once';
+throws-like { $cache.fetch({ song_id => 3 }) }, Exception, 'missing URL rejected';
+
+my $player = MusicBox::Player.new(:$config, :$api);
+$player.set-queue([%( |%song, cache => $path.Str ), %( |%song, song_id => 4 )]);
+$player.set-queue([%song, %( |%song, song_id => 4 )]);
+is $player.current<cache>, $path.Str, 'queue replacement preserves local cache metadata';
+$player.move(0, 1);
+is-deeply $player.ids, ['4', '1'], 'queue move saves new order';
+is $player.current<song_id>, 1, 'moving queue keeps the current song';
+is $player.info<idx>, 1, 'playing index follows moved song';
+is MusicBox::Store.new(:$config).read<player_info><idx>, 1, 'queue movement persists';
+throws-like { $player.move(0, 8) }, Exception, 'invalid queue move rejected';
+
+my $guard = Lock.new;
+my $finished = Promise.new;
+my $tap = $player.events.Supply.tap(-> %event {
+    $guard.protect({ $player.event(%event) });
+    $finished.keep(%event) if $finished.status ~~ Planned;
+});
+LEAVE { $tap.close if $tap.defined }
+ok $player.request-cache(4)<queued>, 'manual caching starts a background task';
+ok $player.request-cache(5)<busy>, 'cache work is bounded while another download runs';
+await Promise.anyof($finished, Promise.in(5));
+is $finished.status, Kept, 'background cache delivers completion';
+ok $player.database<songs>{'4'}<cache>.IO.f, 'completion records cache metadata';
+ok !$player.request-cache(4)<queued>, 'cached manual request finishes immediately';
+$finished = Promise.new;
+$api.fail-download = True;
+ok $player.request-cache(5)<queued>, 'failed cache can report asynchronously';
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'background-error', 'download failure is delivered as an event';
+is $player.state, 'stopped', 'cache failure does not change playback state';
+$finished = Promise.new;
+$api.fail-download = False;
+ok $player.request-cache(5)<queued>, 'failed cache task releases its slot for retry';
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'cache-ready', 'retry succeeds';
+
+$config.values<cache> = True;
+$config.values<show_lyrics> = False;
+$player.set-queue($api.songs([6]));
+$finished = Promise.new;
+$player.start-background;
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'cache-ready', 'cache configuration starts automatic caching';
+ok $player.current<cache>.IO.f, 'automatic cache result persisted';
+
+$config.values<cache> = False;
+$config.values<show_lyrics> = True;
+$player.set-queue($api.songs([7]));
+$finished = Promise.new;
+$player.start-background;
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'lyrics-ready', 'lyrics are fetched in a background task';
+is $player.lyrics<current><text>, '测试歌词', 'saved lyrics become the active timeline';
+is $player.lyrics<current><translation>, 'Translation', 'translation survives background handoff';
+$player.set-queue($api.songs([8]));
+$api.fail-lyrics = True;
+$finished = Promise.new;
+$player.start-background;
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'background-error', 'lyrics failure is delivered as a hash event';
+$api.fail-lyrics = False;
+$finished = Promise.new;
+$player.start-background;
+await Promise.anyof($finished, Promise.in(5));
+is $finished.result<kind>, 'lyrics-ready', 'lyrics failure releases the retry slot';
+
+my $old-token = $player.generation;
+$player.set-queue($api.songs([9]));
+$player.event({ kind => 'lyrics-ready', id => '8', token => $old-token, lyric => '[00:00]旧歌曲', translation => '' });
+ok !$player.status<lyrics_loaded>, 'late lyrics cannot replace a new track timeline';
+$player.remember(%( |%song, song_id => 10, level => 'lossless' ));
+$player.event({ kind => 'cache-ready', id => '10', token => $old-token,
+    level => 'exhigh', path => $path.Str });
+ok !($player.database<songs>{'10'}<cache>:exists), 'late cache cannot overwrite a different quality';
+done-testing;

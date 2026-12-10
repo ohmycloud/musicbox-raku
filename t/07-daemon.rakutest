@@ -1,0 +1,88 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::Store;
+use MusicBox::Daemon;
+my $root = scratch;
+temp %*ENV<MUSICBOX_HOME> = $root.add('home').Str;
+temp %*ENV<MUSICBOX_RUNTIME_DIR> = $root.add('run').Str;
+my $config = test-config($root);
+$config.values<player_backend> = 'mpv';
+$config.values<mpv_parameters> = ['--ao=null'];
+$config.save;
+my $entry = 'bin/musicbox'.IO.absolute.Str;
+LEAVE {
+    try rpc('daemon.shutdown', :$config) if running($config);
+    for ^50 { last unless socket-path($config).e; await Promise.in(0.05) }
+    my $log = $config.home.add('musicbox.log');
+    note $log.slurp if $log.f && $log.s;
+    remove-tree($root);
+}
+ok start-daemon($config, $entry), 'detached daemon starts';
+ok running($config), 'daemon reachable from another process';
+is rpc('daemon.ping', :$config)<hotkeys><state>, 'disabled', 'daemon exposes global shortcut state';
+is rpc('player.status', :$config)<state>, 'stopped', 'headless status';
+is rpc('player.volume', { delta => 7 }, :$config)<volume>, 67, 'RPC volume';
+is rpc('player.mode', { mode => 'single-loop' }, :$config)<mode>, 'single-loop', 'RPC mode';
+is rpc('queue.list', :$config)<size>, 0, 'empty queue';
+throws-like { rpc('nonexistent.method', :$config) }, Exception, 'unknown RPC returns structured error';
+throws-like { rpc('player.volume', { value => 'bad' }, :$config) },
+    Exception, message => /'bad'/, 'unexpected RPC exception returns its message instead of a Block';
+my $duplicate = run $*EXECUTABLE.Str, $entry, 'daemon', 'serve', :out, :err;
+is $duplicate.exitcode, 1, 'single-owner lock rejects second daemon';
+ok running($config), 'duplicate did not remove live socket';
+rpc('daemon.shutdown', :$config);
+for ^50 { last unless socket-path($config).e; await Promise.in(0.05) }
+ok !socket-path($config).e, 'shutdown removes socket';
+is MusicBox::Store.new(:$config).read()<player_info><playing_volume>, 67, 'daemon persisted state';
+my $has-mpv = so %*ENV<PATH>.split(':').first({ .IO.add('mpv').x });
+if $has-mpv {
+    # 15 seconds of PCM silence; no network or audio device is used.
+    sub le(Int $v, Int $n) { (^$n).map({ ($v +> (8 * $_)) +& 255 }) }
+    my $data = Buf.new(0 xx (8000 * 2 * 15));
+    my $wave = Buf.new(|'RIFF'.encode, |le(36 + $data.bytes, 4), |'WAVEfmt '.encode,
+        |le(16,4), |le(1,2), |le(1,2), |le(8000,4), |le(16000,4), |le(2,2), |le(16,2),
+        |'data'.encode, |le($data.bytes,4));
+    $wave.append($data);
+    my $path = $root.add('silence.wav'); $path.spurt($wave);
+    MusicBox::Store.new(:$config).update(-> %d {
+        %d<player_info><player_list> = ['1', '2'];
+        %d<songs>{'1'} = { song_id => 1, song_name => 'silence', artist => 'test', duration => 15,
+            mp3_url => $path.Str, expires => -1, type => 'wav',
+            lyric => "[00:00]开头\n[00:03]第二行", tlyric => '[00:03]Second line' };
+        %d<songs>{'2'} = { song_id => 2, song_name => 'second', mp3_url => $path.Str, duration => 15, expires => -1, type => 'wav' };
+    });
+    ok start-daemon($config, $entry), 'daemon restarts with queue';
+    is rpc('player.play', { index => 0 }, :$config)<state>, 'playing', 'real mpv subprocess launched';
+    await Promise.in(0.5);
+    is rpc('player.pause', :$config)<state>, 'paused', 'mpv IPC pause';
+    is rpc('player.resume', :$config)<state>, 'playing', 'mpv IPC resume';
+    is rpc('player.seek', { position => 3 }, :$config)<position>, 3, 'mpv IPC seek';
+    is rpc('player.lyrics', :$config)<current><text>, '第二行', 'RPC lyrics follow a real mpv seek';
+    is rpc('player.lyrics', :$config)<current><translation>, 'Second line', 'RPC returns synchronized translation';
+    is rpc('queue.move', { from => 0, to => 1 }, :$config)<index>, 1, 'RPC movement keeps current track';
+    is rpc('player.status', :$config)<state>, 'playing', 'queue reorder does not interrupt playback';
+    await Promise.in(1.2);
+    is rpc('player.status', :$config)<lyric><text>, '第二行', 'daemon pulse preserves synchronized lyric';
+    is rpc('queue.shuffle', :$config)<size>, 2, 'RPC shuffle retains queue';
+    is rpc('player.status', :$config)<song><id>, 1, 'shuffle keeps playing song';
+    is rpc('player.status', :$config)<state>, 'playing', 'shuffle does not interrupt backend';
+    my %queue = rpc('queue.list', :$config);
+    my $other = 1 - %queue<index>;
+    is rpc('queue.remove', { index => $other }, :$config)<size>, 1, 'RPC removes another queue song';
+    is rpc('player.status', :$config)<state>, 'playing', 'removing another item leaves playback running';
+    rpc('player.timer', { seconds => .1 }, :$config);
+    await Promise.in(.6);
+    is rpc('player.status', :$config)<state>, 'stopped', 'daemon timer stops audio after requesting client disconnects';
+    rpc('player.play', { index => 0 }, :$config);
+    rpc('player.timer', { seconds => .1 }, :$config);
+    rpc('player.timer', { seconds => 0 }, :$config);
+    await Promise.in(.6);
+    is rpc('player.status', :$config)<state>, 'playing', 'cancelled timer leaves audio playing';
+    is rpc('queue.remove', { index => 0 }, :$config)<size>, 0, 'last playing item can be removed';
+    is rpc('player.status', :$config)<state>, 'stopped', 'removing final song stops backend';
+    is rpc('player.stop', :$config)<state>, 'stopped', 'mpv stops';
+} else { skip 'mpv not installed', 20 }
+done-testing;

@@ -1,0 +1,114 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::CLI;
+use NeteaseMusic;
+my $root = scratch;
+LEAVE remove-tree($root);
+temp %*ENV<MUSICBOX_HOME> = $root.add('home').Str;
+temp %*ENV<MUSICBOX_RUNTIME_DIR> = $root.add('run').Str;
+sub cli(*@args) {
+    my $p = run $*EXECUTABLE.Str, 'bin/musicbox', |@args, :out, :err;
+    { code => $p.exitcode, out => $p.out.slurp(:close), err => $p.err.slurp(:close) }
+}
+my %p = parse-args(<play --songs 3 5 --json>);
+is-deeply %p<options><songs>, [3,5], 'multiple song IDs';
+throws-like { parse-args(<search x --bad>) }, Exception, 'unknown option rejected';
+throws-like { parse-args(<song url 1 --quality>) }, Exception, 'missing value rejected';
+my %r = cli('config', 'get', 'music_quality', '--json');
+is %r<code>, 0, 'config command';
+is from-json(%r<out>)<data><music_quality>, 0, 'config JSON contract';
+is %r<err>, '', 'successful JSON leaves stderr empty';
+%r = cli('play', '--id', '1', '--dry-run', '--json');
+is from-json(%r<out>)<data><method>, 'player.play', 'dry run RPC preview';
+ok !$root.add('home').e, 'dry run does not write config or start daemon';
+%r = cli('song', 'url', '1', '--quality', 'vivid', '--json');
+is %r<code>, 2, 'invalid quality exit 2';
+is from-json(%r<err>)<error><type>, 'invalid_args', 'errors on stderr';
+is %r<out>, '', 'failed JSON leaves stdout empty';
+%r = cli('auth', 'logout', '--json');
+is %r<code>, 10, 'logout requires existing CLI confirmation flag';
+%r = cli('queue', 'clear', '--json');
+is %r<code>, 10, 'queue clear requires confirmation';
+%r = cli('status', '--no-daemon-autostart', '--json');
+is %r<code>, 4, 'missing daemon exit 4';
+%r = cli('volume', '-10', '--dry-run', '--json');
+is from-json(%r<out>)<data><params><delta>, -10, 'negative positional volume';
+%r = cli('queue', 'move', '0', '2', '--dry-run', '--json');
+is from-json(%r<out>)<data><method>, 'queue.move', 'queue movement has an RPC preview';
+is-deeply from-json(%r<out>)<data><params>, { from => 0, to => 2 }, 'queue indexes preserved';
+%r = cli('queue', 'move', '-1', '2', '--dry-run', '--json');
+is %r<code>, 2, 'negative queue index rejected before daemon access';
+%r = cli('queue', 'remove', '2', '--dry-run', '--json');
+is from-json(%r<out>)<data><params><index>, 2, 'queue removal RPC preview';
+%r = cli('queue', 'shuffle', '--dry-run', '--json');
+is from-json(%r<out>)<data><method>, 'queue.shuffle', 'queue shuffle RPC preview';
+%r = cli('timer', '1.5', '--dry-run', '--json');
+is from-json(%r<out>)<data><params><seconds>, 90, 'timer CLI converts minutes to seconds';
+%r = cli('timer', '-1', '--dry-run', '--json');
+is %r<code>, 2, 'negative timer rejected before daemon access';
+%r = cli('play', '--id', '1', '--album', '2', '--dry-run', '--json');
+is %r<code>, 2, 'mutually exclusive sources';
+%r = cli('search', 'x', '--limit', '-1', '--json');
+is %r<code>, 2, 'invalid limits rejected before network';
+%r = cli('daemon', 'status', '--json');
+is from-json(%r<out>)<data><running>, False, 'daemon status does not autostart';
+%r = cli('hotkeys', 'status', '--json');
+is from-json(%r<out>)<data><enabled>, False, 'global shortcuts disabled by default';
+is from-json(%r<out>)<data><state>, 'daemon_not_running', 'hotkey status never starts daemon';
+my $source = $root.add('python-data'); $source.mkdir;
+$source.add('config.json').spurt('{"music_quality":{"value":"lossless"}}');
+$source.add('database.json').spurt('{"collections":[],"songs":{}}');
+$source.add('cookie.txt').spurt("# Netscape HTTP Cookie File\n");
+%r = cli('migrate', '--from', $source.Str, '--json');
+is %r<code>, 0, 'explicit migration succeeds';
+is-deeply from-json(%r<out>)<data><copied>, <config.json database.json cookie.txt>.Array, 'migration reports copied files';
+is $source.add('config.json').slurp, $root.add('home/config.json').slurp, 'migration preserves source bytes';
+%r = cli('migrate', '--from', $source.Str, '--json');
+is %r<code>, 2, 'repeat migration refuses to overwrite';
+my $login-api = NeteaseMusic.new(:config(test-config($root)), :transport(-> | {
+    { code => 200, unikey => 'render-regression-test' }
+}));
+my $tty-output = $root.add('login.tty').open(:w);
+$tty-output does role { method t() { True } };
+my $login-exit;
+{
+    temp $*OUT = $tty-output;
+    $login-exit = run-cli(<auth login --no-wait>, :api($login-api), :entry('bin/musicbox'.IO.absolute.Str));
+}
+$tty-output.close;
+is $login-exit, 0, 'QR login human output succeeds';
+my $login-text = $root.add('login.tty').slurp(:bin).decode;
+ok $login-text.starts-with("\r\e[30;47m"), 'QR login positions first row at column zero';
+unlike $login-text, /<!after "\r"> "\n"/, 'QR login rows and final notice use CRLF on a TTY';
+like $login-text, /'UNIKEY: render-regression-test'/, 'human login output displays the issued key';
+like $login-text, /"auth login --check 'render-regression-test' --json"/, 'human login output includes a check command with the same key';
+like $login-text, /'--no-wait 已退出'/, 'human login output explains that confirmation must be checked separately';
+my $json-output = $root.add('login.json').open(:w);
+{
+    temp $*OUT = $json-output;
+    $login-exit = run-cli(<auth login --no-wait --json>, :api($login-api), :entry('bin/musicbox'.IO.absolute.Str));
+}
+$json-output.close;
+my %login = from-json($root.add('login.json').slurp);
+is %login<data><unikey>, 'render-regression-test', 'JSON login retains key';
+unlike %login<data><qr_ascii>, /<[\r\e]>/, 'JSON QR contains no terminal escape or carriage return';
+for <artist album playlist> -> $type {
+    my %item = id => 7, name => '搜索结果', alias => ['别名'], artist => { name => '歌手' }, creator => { nickname => '创建者' };
+    my $search-api = NeteaseMusic.new(:config(test-config($root)), :transport(-> | {
+        { result => { ($type ~ 's') => [%item.item] } }
+    }));
+    my $output = $root.add("search-$type.json").open(:w);
+    my $code;
+    {
+        temp $*OUT = $output;
+        $code = run-cli(['search', '测试', '--type', $type, '--json'], :api($search-api), :entry('bin/musicbox'.IO.absolute.Str));
+    }
+    $output.close;
+    is $code, 0, "$type search renders JSON";
+    is from-json($root.add("search-$type.json").slurp)<data>[0]{"{$type}_id"}, 7,
+        "$type search serializes records instead of Blocks";
+}
+done-testing;

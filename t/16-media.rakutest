@@ -1,0 +1,110 @@
+use v6.d;
+use Test;
+use MusicBox::HTTP;
+use MusicBox::Media;
+use MusicBox::Player;
+use lib 't/lib';
+use TestSupport;
+my $root = scratch;
+my @taps; my @connections;
+my $player; my $relay;
+LEAVE {
+    try $player.shutdown if $player.defined;
+    try $relay.close if $relay.defined;
+    try .close for @connections;
+    try .close for @taps;
+    remove-tree($root) if $root.defined;
+}
+temp %*ENV<NO_PROXY> = ''; temp %*ENV<no_proxy> = '';
+my $config = test-config($root);
+$config.values<proxy> = 'direct';
+ok !needs-relay('https://example.com/song', $config), 'direct config needs no media relay';
+$config.values<proxy> = 'socks5://127.0.0.1:1080';
+ok needs-relay('https://example.com/song', $config), 'proxied streaming needs relay';
+ok !needs-relay('/tmp/song.mp3', $config), 'local cache never uses relay';
+$config.values<proxy> = 'direct';
+
+sub le(Int $v, Int $n) { (^$n).map({ ($v +> (8 * $_)) +& 255 }) }
+my $data = Buf.new(0 xx (8000 * 2 * 30));
+my $wave = Buf.new(|'RIFF'.encode, |le(36 + $data.bytes, 4), |'WAVEfmt '.encode,
+    |le(16,4), |le(1,2), |le(1,2), |le(8000,4), |le(16000,4), |le(2,2), |le(16,2),
+    |'data'.encode, |le($data.bytes,4));
+$wave.append($data);
+my @requests;
+my $origin = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
+    @connections.push($conn);
+    start {
+        my $reader = MusicBox::HTTP::Reader.new(:socket($conn), :deadline(now + 5));
+        try {
+            my $head = $reader.header; $reader.close; @requests.push($head);
+            if $head.starts-with('GET /chunked ') {
+                await $conn.print("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n");
+            } else {
+                my ($from, $to, $status) = 0, $wave.bytes - 1, 200;
+                if $head ~~ /:i 'Range:' \s* 'bytes=' (\d+) '-' (\d*) / {
+                    $from = $0.Int; $to = $1.chars ?? ($1.Int min $wave.bytes - 1) !! $wave.bytes - 1; $status = 206;
+                }
+                my $body = $wave.subbuf($from, $to - $from + 1);
+                my $range = $status == 206 ?? "Content-Range: bytes $from-$to/{$wave.bytes}\r\n" !! '';
+                await $conn.print("HTTP/1.1 $status OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n{$range}Content-Length: {$body.bytes}\r\nConnection: close\r\n\r\n");
+                await $conn.write($body) unless $head.starts-with('HEAD ');
+            }
+            CATCH { default { } }
+        }
+        $reader.close; try $conn.close;
+    }
+});
+@taps.push($origin);
+my $port = await $origin.socket-port;
+my $client = MusicBox::HTTP.new(:proxy<direct>, :timeout(5));
+$relay = MusicBox::Media.new(:$config, :source("http://127.0.0.1:$port/audio"));
+my $url = $relay.start;
+my $response = await $client.request('GET', $url, :headers(['Range' => 'bytes=0-3']));
+is $response.status, 206, 'relay preserves partial-response status';
+is $response.header('content-range'), "bytes 0-3/{$wave.bytes}", 'relay preserves range header';
+is-deeply (await $response.body-blob).list.Array, 'RIFF'.encode.list.Array, 'range forwarded without byte corruption';
+throws-like { await $client.request('GET', $url ~ '/wrong') }, Exception, 'random relay path required';
+my $head = await $client.request('HEAD', $url);
+is $head.header('content-length'), $wave.bytes.Str, 'HEAD preserves media length';
+$relay.close;
+$relay = MusicBox::Media.new(:$config, :source("http://127.0.0.1:$port/chunked"));
+my $chunked = await $client.request('GET', $relay.start);
+is (await $chunked.body-text), 'abcde', 'unknown-length stream is forwarded using valid chunked framing';
+$relay.close;
+
+my $has-mpv = so %*ENV<PATH>.split(':').first({ .IO.add('mpv').x });
+if $has-mpv {
+    my $connected = Promise.new;
+    my $proxy = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
+        @connections.push($conn);
+        start {
+            try {
+                my $reader = MusicBox::HTTP::Reader.new(:socket($conn), :deadline(now + 5));
+                my $head = $reader.header; $reader.close;
+                $connected.keep($head) if $connected.status ~~ Planned;
+                my $remote = await IO::Socket::Async.connect('127.0.0.1', $port);
+                @connections.push($remote);
+                @taps.push($remote.Supply(:bin).tap(-> $b { $conn.write($b) }, done => { try $conn.close }));
+                @taps.push($conn.Supply(:bin).tap(-> $b { $remote.write($b) }, done => { try $remote.close }));
+                await $conn.print("HTTP/1.1 200 Connection established\r\n\r\n");
+                CATCH { default { try $conn.close } }
+            }
+        }
+    });
+    @taps.push($proxy);
+    my $proxy-port = await $proxy.socket-port;
+    $config.values<proxy> = "http://127.0.0.1:$proxy-port";
+    $config.values<player_backend> = 'mpv'; $config.values<mpv_parameters> = ['--ao=null'];
+    $config.values<show_lyrics> = False;
+    $player = MusicBox::Player.new(:$config);
+    $player.set-queue([{song_id => 1, song_name => 'proxied silence', duration => 30, type => 'wav',
+        expires => -1, mp3_url => "http://127.0.0.1:$port/audio"},]);
+    is $player.play<state>, 'playing', 'mpv starts with a proxied media URL';
+    await Promise.anyof($connected, Promise.in(5));
+    is $connected.status, Kept, 'audio backend actually requested media through CONNECT';
+    await Promise.in(.5);
+    is $player.pause<state>, 'paused', 'proxied audio is playable by real mpv';
+    is $player.seek(2)<position>, 2, 'mpv seek remains available through relay';
+    is $player.stop<state>, 'stopped', 'stop closes proxied media';
+} else { skip 'mpv not installed', 5 }
+done-testing;

@@ -1,0 +1,64 @@
+{
+  "name": "Netease::MusicBox",
+  "version": "0.4.2",
+  "description": "NetEase MusicBox CLI, daemon and terminal player in Raku",
+  "auth": "zef:ohmycloudy",
+  "authors": [
+    "ohmycloudy@gmail.com"
+  ],
+  "license": "MIT",
+  "perl": "6.d",
+  "depends": [
+    "Cro::HTTP:auth<zef:cro>",
+    "JSON::Fast",
+    "OpenSSL",
+    "MIME::Base64",
+    "Crypt::Random",
+    "DateTime::Parse",
+    "Compress::Zlib:auth<zef:apogee>",
+    "Terminal::Print:auth<zef:terminal-printers>",
+    "Terminal::API",
+    "Image::QRCode",
+    "Text::Levenshtein::Damerau:auth<github:ugexe>",
+    "Cro::TLS",
+    "IO::Socket::Async::SSL"
+  ],
+  "test-depends": [
+    "Test"
+  ],
+  "provides": {
+    "Netease::MusicBox": "lib/Netease/MusicBox.rakumod",
+    "MusicBox": "lib/MusicBox.rakumod",
+    "MusicBox::Error": "lib/MusicBox/Error.rakumod",
+    "MusicBox::Config": "lib/MusicBox/Config.rakumod",
+    "MusicBox::Store": "lib/MusicBox/Store.rakumod",
+    "MusicBox::CLI": "lib/MusicBox/CLI.rakumod",
+    "MusicBox::Player": "lib/MusicBox/Player.rakumod",
+    "MusicBox::Lyrics": "lib/MusicBox/Lyrics.rakumod",
+    "MusicBox::Cache": "lib/MusicBox/Cache.rakumod",
+    "MusicBox::Desktop": "lib/MusicBox/Desktop.rakumod",
+    "MusicBox::IPC": "lib/MusicBox/IPC.rakumod",
+    "MusicBox::Daemon": "lib/MusicBox/Daemon.rakumod",
+    "MusicBox::Terminal": "lib/MusicBox/Terminal.rakumod",
+    "MusicBox::Search": "lib/MusicBox/Search.rakumod",
+    "MusicBox::HTTP": "lib/MusicBox/HTTP.rakumod",
+    "MusicBox::Media": "lib/MusicBox/Media.rakumod",
+    "MusicBox::Hotkeys": "lib/MusicBox/Hotkeys.rakumod",
+    "MusicBox::Hotkeys::Binding": "lib/MusicBox/Hotkeys/Binding.rakumod",
+    "MusicBox::Hotkeys::Mac": "lib/MusicBox/Hotkeys/Mac.rakumod",
+    "MusicBox::TUI": "lib/MusicBox/TUI.rakumod",
+    "MusicBox::TUI::Layout": "lib/MusicBox/TUI/Layout.rakumod",
+    "MusicBox::TUI::Renderer": "lib/MusicBox/TUI/Renderer.rakumod",
+    "MusicBox::TUI::Polling": "lib/MusicBox/TUI/Polling.rakumod",
+    "NeteaseMusic": "lib/NeteaseMusic.rakumod",
+    "NeteaseMusic::Encrypt": "lib/NeteaseMusic/Encrypt.rakumod",
+    "NeteaseMusic::Cookies": "lib/NeteaseMusic/Cookies.rakumod"
+  },
+  "resources": [],
+  "tags": [
+    "music",
+    "netease",
+    "cli",
+    "tui"
+  ]
+}

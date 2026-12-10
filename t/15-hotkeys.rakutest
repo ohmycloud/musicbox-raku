@@ -1,0 +1,65 @@
+use v6.d;
+use Test;
+use NativeCall;
+use MusicBox::Config;
+use MusicBox::Hotkeys;
+use MusicBox::Hotkeys::Binding;
+use lib 't/lib';
+use TestSupport;
+my $root = scratch;
+LEAVE remove-tree($root) if $root.defined;
+my $config = test-config($root);
+is parse-binding('<ctrl><alt>p')<code>, 35, 'legacy GTK notation maps to physical P key';
+is parse-binding('<ctrl><alt>p')<modifiers>, 6144, 'Carbon modifier mask';
+is parse-binding('<cmd><shift>F19')<code>, 80, 'function key and aliases';
+throws-like { parse-binding('p') }, Exception, 'plain typing key cannot be globally captured';
+throws-like { parse-binding('<shift>p') }, Exception, 'shift alone cannot capture typing';
+throws-like { parse-binding('<unknown>p') }, Exception, 'unknown modifier rejected';
+is-deeply bindings-for($config).map(*.<action>).Array, <toggle next prev>.Array, 'three playback actions';
+$config.values<global_next> = $config.get('global_play_pause');
+throws-like { bindings-for($config) }, Exception, 'duplicate hotkey rejected';
+$config.values<global_next> = '';
+is bindings-for($config).elems, 2, 'empty binding disables individual action';
+my $manager = MusicBox::Hotkeys.new(:$config, :entry('bin/musicbox'.IO.absolute.Str));
+$manager.start;
+is $manager.state, 'disabled', 'global hotkeys are opt-in';
+$manager.close;
+
+if $*KERNEL.name eq 'darwin' {
+    use MusicBox::Hotkeys::Mac;
+    constant CARBON = '/System/Library/Frameworks/Carbon.framework/Carbon';
+    sub CreateEvent(Pointer, uint32, uint32, num64, uint32, CArray[Pointer] --> int32) is native({ CARBON }) { * }
+    sub SetEventParameter(Pointer, uint32, uint32, ulong, CArray[uint32] --> int32) is native({ CARBON }) { * }
+    sub GetMainEventQueue(--> Pointer) is native({ CARBON }) { * }
+    sub PostEventToQueue(Pointer, Pointer, int16 --> int32) is native({ CARBON }) { * }
+    sub ReleaseEvent(Pointer) is native({ CARBON }) { * }
+    $config.values<global_play_pause> = '<ctrl><alt><cmd><shift>F18';
+    $config.values<global_next> = '<ctrl><alt><cmd><shift>F19';
+    $config.values<global_previous> = '<ctrl><alt><cmd><shift>F20';
+    my @events;
+    my @posted;
+    my $code = run-hotkeys($config, -> %event { @events.push(%event) }, :duration(.3), :ready({
+        for 1..3 -> $id {
+            my $event = CArray[Pointer].new; $event[0] = Pointer;
+            my $made = CreateEvent(Pointer, 0x6B657962, 5, 0e0, 0, $event);
+            my $set = SetEventParameter($event[0], 0x2D2D2D2D, 0x686B6964, 8, CArray[uint32].new(0x4D425852, $id));
+            @posted.push($made, $set, PostEventToQueue(GetMainEventQueue(), $event[0], 1));
+            ReleaseEvent($event[0]);
+        }
+    }));
+    is $code, 0, 'native macOS hotkeys register and cleanly unregister';
+    ok @events[0]<ready>, 'native listener reports readiness';
+    ok @posted.all == 0, 'synthetic events posted to this process only';
+    is-deeply @events.grep(*.<action>.defined).map(*.<action>).Array, <toggle next prev>.Array,
+        'native event dispatcher translates all three actions without posting system keystrokes';
+    $config.values<global_hotkeys> = True;
+    $config.save;
+    my $child = MusicBox::Hotkeys.new(:$config, :entry('bin/musicbox'.IO.absolute.Str));
+    LEAVE { $child.close if $child.defined }
+    $child.start;
+    for ^100 { last if $child.state eq any(<ready failed>); await Promise.in(.05) }
+    is $child.state, 'ready', 'background helper CLI registers configured hotkeys';
+    $child.close;
+    is $child.state, 'stopped', 'helper closes without affecting daemon playback';
+} else { skip 'macOS native integration', 6 }
+done-testing;

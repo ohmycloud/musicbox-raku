@@ -1,0 +1,75 @@
+use v6.d;
+use Test;
+use lib 't/lib';
+use TestSupport;
+use MusicBox::TUI;
+use NeteaseMusic;
+
+my $root = scratch;
+LEAVE remove-tree($root);
+my $config = test-config($root);
+my $dns = '服务器域名解析失败，请检查网络或 DNS 后重试';
+class OfflineAPI is NeteaseMusic {
+    has Int $.requests = 0;
+    method top-artists(|) {
+        $!requests++;
+        die '服务器域名解析失败，请检查网络或 DNS 后重试';
+    }
+}
+class NavigationUI is MusicBox::TUI {
+    has Int $.jobs = 0;
+    has Int $.commands = 0;
+    method work(&job) {
+        $!jobs++;
+        my %result;
+        try {
+            %result = job();
+            CATCH { default { %result = error => .message } }
+        }
+        self.finish-work(%result);
+    }
+    method command(|) { $!commands++ }
+}
+my $api = OfflineAPI.new(:$config);
+my $ui = NavigationUI.new(:$config, :$api, :entry('bin/musicbox'.IO.absolute.Str));
+$ui.home;
+$ui.action('artists');
+like $ui.visible-error, /'服务器域名解析失败'/, 'failed network action is still reported';
+is $api.requests, 1, 'explicit entry performs one service request';
+for <j k PageDown PageUp G g m h> -> $key {
+    $ui.key($key);
+    is $ui.visible-error, '', "$key dismisses the previous error";
+}
+is $api.requests, 1, 'moving, paging and returning issue no service requests';
+is $ui.jobs, 1, 'local navigation starts no additional workers';
+is $ui.commands, 0, 'local navigation sends no daemon commands';
+$ui.action('artists');
+like $ui.visible-error, /'服务器域名解析失败'/, 'an explicit retry reports a fresh failure';
+is $api.requests, 2, 'retry actually contacts the service again';
+is $ui.visible-error(now + 6), '', 'notification expires after five seconds without blocking';
+
+my %failed = state => 'stopped', song => {id => 7}, error => $dns;
+$ui.update-status(%failed);
+is $ui.visible-error, $dns, 'new backend failure is reported';
+$ui.key('j');
+for ^3 { $ui.update-status(%failed) }
+is $ui.visible-error, '', 'identical status polls cannot resurrect a dismissed error';
+my %frame = $ui.render-frame(110,34);
+is %frame<rows>[%frame<footer>].elems, 0, 'retained daemon error does not bypass notification dismissal';
+$ui.update-status({state => 'playing', song => {id => 7}});
+$ui.update-status(%failed);
+is $ui.visible-error, $dns, 'failure after recovery is treated as a new event';
+$ui.key('j');
+$ui.update-status({state => 'stopped', song => {id => 8}, error => $dns});
+is $ui.visible-error, $dns, 'failure of another track remains visible';
+
+my $context = $ui.dismiss-error;
+$ui.key('j');
+$ui.finish-work({error => $dns, error-context => $context});
+is $ui.visible-error, '', 'late worker failure from before navigation is ignored';
+$context = $ui.dismiss-error;
+$ui.finish-work({error => $dns, error-context => $context});
+is $ui.visible-error, $dns, 'failure belonging to the current interaction is shown';
+$ui.view('another page', 'menu', [{name => 'test'},]);
+is $ui.visible-error, '', 'changing the view also clears the old notification';
+done-testing;

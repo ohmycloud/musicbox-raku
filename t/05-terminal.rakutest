@@ -1,0 +1,31 @@
+use v6.d;
+use Test;
+use MusicBox::Terminal;
+is cell-width('中文abc'), 7, 'Chinese terminal columns';
+is fit-text('中文abc', 5), '中文a', 'clip by columns';
+is cell-width("e\x[301]"), 1, 'combining accent';
+is fit-text('中文', 1), '', 'never split a wide character';
+is clean-text("a\e[31m\nb"), 'a [31m b', 'control bytes sanitized';
+my $qr = qr-ascii('https://music.163.com/login?codekey=fixture');
+ok $qr.lines.elems > 10, 'QR fits into half-block rows';
+ok $qr.contains('█'), 'QR contains data modules';
+my %halves = ' ' => [0, 0], '▀' => [1, 0], '▄' => [0, 1], '█' => [1, 1];
+my @pixels;
+for $qr.lines -> $line {
+    my @pairs = $line.comb.map({ %halves{$_} });
+    @pixels.push(@pairs.map(*.[0]).Array, @pairs.map(*.[1]).Array);
+}
+my @finder = <1111111 1000001 1011101 1011101 1011101 1000001 1111111>;
+is-deeply (4..10).map({ @pixels[$_][4..10].join }).Array, @finder.map(*.Str).Array,
+    'top-left finder uses black ink on white background';
+ok @pixels[^4].map({ .sum == 0 }).all, 'top quiet zone contains no black pixels';
+my $terminal = qr-terminal($qr);
+is $terminal.split("\r\n").elems, $qr.lines.elems + 1, 'each QR row ends with CRLF';
+unlike $terminal, /<!after "\r"> "\n"/, 'no line feed without carriage return';
+ok $terminal.starts-with("\r\e[30;47m"), 'first row starts at column zero with fixed colors';
+is $terminal.comb("\e[0m").elems, $qr.lines.elems, 'each row restores terminal colors';
+is theme-color({pair1 => [22,148]}, 'pair1'), '22 on_148', 'legacy 256-color pair translated';
+is theme-color({pair1 => [22,148]}, 'pair1', :transparent), '22 on_default', 'transparent terminal keeps foreground';
+is theme-color({pair1 => [-1,-1]}, 'pair1'), 'default on_default', 'default terminal colors supported';
+is theme-color({pair1 => [999,0]}, 'pair1'), '', 'invalid color falls back safely';
+done-testing;

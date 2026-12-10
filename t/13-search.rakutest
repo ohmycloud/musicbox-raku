@@ -1,0 +1,19 @@
+use v6.d;
+use Test;
+use MusicBox::Search;
+my @songs = { song_id => 1, song_name => 'Hello World', artist => 'Adele' },
+    { song_id => 2, song_name => 'Hello', artist => 'Other' },
+    { song_id => 3, song_name => '晴天', artist => '周杰伦', album_name => '叶惠美' },
+    { song_id => 4, song_name => 'World', artist => 'Adele' };
+is-deeply ranked-items(@songs, 'hello').map(*.<index>).Array, [1,0], 'exact match ranks before substring';
+is ranked-items(@songs, 'HELOL')[0]<item><song_id>, 2, 'case folding and transposed letters';
+is ranked-items(@songs, '晴田')[0]<item><song_id>, 3, 'Chinese substitution can match';
+is ranked-items(@songs, '叶惠美')[0]<index>, 2, 'album metadata searchable';
+is-deeply ranked-items(@songs, 'adele').map(*.<index>).Array, [0,3], 'equal scores retain original order';
+is-deeply ranked-items(@songs, '   ').map(*.<index>).Array, [0,1,2,3], 'empty query restores complete original order';
+is ranked-items(@songs, 'unrelated-xyz').elems, 0, 'unrelated strings excluded';
+is ranked-items(@songs, 'hello', :limit(1)).elems, 1, 'result limit';
+is ranked-items([{name => "Café"},], "Cafe\x[301]")[0]<index>, 0, 'canonically equivalent Unicode matches';
+is @songs[0]<song_id>, 1, 'ranking does not mutate source list';
+is ranked-items(@songs, 'hello', :cancelled({ True })).elems, 0, 'obsolete ranking can be cancelled';
+done-testing;

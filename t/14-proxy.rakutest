@@ -1,0 +1,155 @@
+use v6.d;
+use Test;
+use IO::Socket::Async::SSL;
+use MusicBox::HTTP;
+use MusicBox::Media;
+use lib 't/lib';
+use TestSupport;
+
+ok bypass-proxy('api.music.163.com', 443, '.music.163.com'), 'NO_PROXY matches subdomains';
+ok !bypass-proxy('evil-music.163.com', 443, 'music.163.com'), 'NO_PROXY checks domain boundary';
+ok !bypass-proxy('example.com', 443, 'example.com:80'), 'NO_PROXY respects port';
+ok bypass-proxy('::1', 443, '[::1]:443'), 'IPv6 NO_PROXY rule';
+is-deeply socks-address('127.0.0.1').list.Array, [1,127,0,0,1], 'SOCKS5 IPv4 literal uses binary address';
+is-deeply socks-address('[::1]').list.Array, [4, |(0 xx 15),1], 'SOCKS5 IPv6 literal uses binary address';
+is proxy-route('https','example.com',443,:proxy<direct>, :env({ HTTPS_PROXY => 'http://proxy:8080' })).elems, 0, 'explicit direct ignores proxy environment';
+my %route = proxy-route('https','example.com',443, :env({ https_proxy => 'socks5h://localhost:1081' }));
+is %route<kind>, 'socks5h', 'lowercase HTTPS proxy environment supported';
+is %route<port>, 1081, 'SOCKS proxy port';
+%route = proxy-route('https','example.com',443,:proxy('http://u%40x:p%3Aw@localhost:7890'), :env({}));
+is %route<user>, 'u@x', 'proxy username percent decoded';
+is %route<password>, 'p:w', 'proxy password percent decoded';
+throws-like { proxy-route('https','example.com',443,:proxy<ftp://localhost>, :env({})) }, Exception, 'unsupported proxy rejected';
+
+my $root = scratch;
+my @taps; my @connections;
+LEAVE {
+    try .close for @taps;
+    try .close for @connections;
+    remove-tree($root) if $root.defined;
+}
+my $cert = $root.add('cert.pem'); my $key = $root.add('key.pem');
+my $openssl = run 'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', $key.Str,
+    '-out', $cert.Str, '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', :out, :err;
+die 'openssl test certificate generation failed' if $openssl.exitcode;
+my @requests;
+my $port-probe = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $c { $c.close });
+my $target-port = await $port-probe.socket-port;
+$port-probe.close;
+my $origin = IO::Socket::Async::SSL.listen('127.0.0.1', $target-port, :certificate-file($cert.Str), :private-key-file($key.Str)).tap(-> $conn {
+    @connections.push($conn);
+    my $buffer = '';
+    my $handled = False;
+    @taps.push($conn.Supply.tap(-> $text {
+        $buffer ~= $text;
+        if !$handled && $buffer.contains("\r\n\r\n") {
+            $handled = True; @requests.push($buffer);
+            start {
+                await $conn.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n" ~ '{"ok":true}');
+                $conn.close;
+            }
+        }
+    }));
+});
+@taps.push($origin);
+sub proxy(&handshake) {
+    my $listener = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
+        @connections.push($conn);
+        start {
+            try {
+                my $reader = MusicBox::HTTP::Reader.new(:socket($conn), :deadline(now + 10));
+                my $reply = handshake($conn, $reader);
+                $reader.close;
+                my $upstream = await IO::Socket::Async.connect('127.0.0.1', $target-port);
+                @connections.push($upstream);
+                @taps.push($upstream.Supply(:bin).tap(-> $b { $conn.write($b) }, done => { try $conn.close }));
+                @taps.push($conn.Supply(:bin).tap(-> $b { $upstream.write($b) }, done => { try $upstream.close }));
+                # Fragment the handshake to exercise the byte reader.
+                await $conn.write($reply.subbuf(0, 1));
+                await Promise.in(.01);
+                await $conn.write($reply.subbuf(1));
+                CATCH { default { try $conn.close } }
+            }
+        }
+    });
+    @taps.push($listener);
+    await $listener.socket-port
+}
+my $connect-request = Promise.new;
+my $http-port = proxy(-> $conn, $reader {
+    my $head = $reader.header;
+    $connect-request.keep($head) if $connect-request.status ~~ Planned;
+    "HTTP/1.1 200 Connection established\r\n\r\n".encode
+});
+my $http = MusicBox::HTTP.new(:timeout(5), :ca-file($cert.Str), :proxy("http://user:secret\@127.0.0.1:$http-port"));
+{
+    temp %*ENV<no_proxy> = '';
+    temp %*ENV<NO_PROXY> = '';
+    my %before = %*ENV;
+    my $response = await $http.request('GET', "https://localhost:$target-port/test");
+    is (await $response.body-text), '{"ok":true}', 'HTTPS works through a real CONNECT tunnel with verified TLS';
+    ok %*ENV eqv %before, 'request leaves caller environment unchanged (values never logged)';
+    my $relay = MusicBox::Media.new(:config(test-config($root)), :http($http), :source("https://localhost:$target-port/relay"));
+    LEAVE { $relay.close if $relay.defined }
+    my $local = MusicBox::HTTP.new(:proxy<direct>);
+    my $relayed = await $local.request('GET', $relay.start);
+    is (await $relayed.body-text), '{"ok":true}', 'loopback media relay uses the verified HTTPS CONNECT client';
+}
+like $connect-request.result, /"CONNECT localhost:$target-port HTTP/1.1"/, 'CONNECT sends authority target';
+like $connect-request.result, /'Proxy-Authorization: Basic dXNlcjpzZWNyZXQ='/, 'CONNECT authenticates only to proxy';
+unlike @requests[0], /:i 'Proxy-Authorization'/, 'proxy credentials never reach HTTPS origin';
+my $socks-request = Promise.new;
+my $socks-port = proxy(-> $conn, $reader {
+    die 'bad greeting' unless $reader.take(3).list eqv (5,1,2);
+    await $conn.write(Buf.new(5,2));
+    die 'bad auth version' unless $reader.take(1)[0] == 1;
+    my $user = $reader.take($reader.take(1)[0]).decode;
+    my $password = $reader.take($reader.take(1)[0]).decode;
+    await $conn.write(Buf.new(1,0));
+    die 'bad connect' unless $reader.take(4).list eqv (5,1,0,3);
+    my $host = $reader.take($reader.take(1)[0]).decode;
+    my $port = $reader.take(2);
+    $socks-request.keep({ :$user, :$password, :$host, port => $port[0] * 256 + $port[1] });
+    Buf.new(5,0,0,1,127,0,0,1,0,0)
+});
+{
+    temp %*ENV<no_proxy> = ''; temp %*ENV<NO_PROXY> = '';
+    my $socks = MusicBox::HTTP.new(:timeout(5), :ca-file($cert.Str), :proxy("socks5h://user:secret\@127.0.0.1:$socks-port"));
+    my $response = await $socks.request('GET', "https://localhost:$target-port/socks");
+    is (await $response.body-text), '{"ok":true}', 'HTTPS works through authenticated SOCKS5';
+    my %got = $socks-request.result;
+    is-deeply %got, { user => 'user', password => 'secret', host => 'localhost', port => $target-port }, 'SOCKS5 passes remote DNS name and credentials';
+    my $untrusted = MusicBox::HTTP.new(:timeout(3), :proxy("http://127.0.0.1:$http-port"));
+    throws-like { await $untrusted.request('GET', "https://localhost:$target-port/untrusted") }, Exception, 'proxy does not bypass TLS certificate verification';
+    my $plain-port = proxy(-> $conn, $reader {
+        die 'bad greeting' unless $reader.take(3).list eqv (5,1,0);
+        await $conn.write(Buf.new(5,0));
+        $reader.take(4); $reader.take($reader.take(1)[0]); $reader.take(2);
+        Buf.new(5,0,0,3,9,|'localhost'.encode,0,0)
+    });
+    my $plain = MusicBox::HTTP.new(:timeout(5), :ca-file($cert.Str), :proxy("socks5://127.0.0.1:$plain-port"));
+    my $response2 = await $plain.request('GET', "https://localhost:$target-port/no-auth");
+    is (await $response2.body-text), '{"ok":true}', 'SOCKS5 also supports no-auth and domain bound-address responses';
+    my $denied-port = proxy(-> $conn, $reader { $reader.header; "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".encode });
+    my $denied = MusicBox::HTTP.new(:timeout(2), :proxy("http://127.0.0.1:$denied-port"));
+    throws-like { await $denied.request('GET', "https://localhost:$target-port/denied") }, Exception,
+        message => /'CONNECT'/, 'rejected CONNECT cannot fall back to a plaintext origin request';
+}
+my $overflow-server = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn {
+    @connections.push($conn);
+    start { try await $conn.write(Buf.new(0 xx 70000)) }
+});
+@taps.push($overflow-server);
+my $overflow-conn = await IO::Socket::Async.connect('127.0.0.1', await $overflow-server.socket-port);
+@connections.push($overflow-conn);
+my $reader = MusicBox::HTTP::Reader.new(:socket($overflow-conn), :deadline(now + 2));
+LEAVE { $reader.close if $reader.defined }
+throws-like { $reader.take(70000) }, Exception, message => /'缓冲区过大'/, 'handshake buffering is bounded';
+my $silent-server = IO::Socket::Async.listen('127.0.0.1', 0).tap(-> $conn { @connections.push($conn) });
+@taps.push($silent-server);
+my $silent-conn = await IO::Socket::Async.connect('127.0.0.1', await $silent-server.socket-port);
+@connections.push($silent-conn);
+my $silent = MusicBox::HTTP::Reader.new(:socket($silent-conn), :deadline(now + .1));
+LEAVE { $silent.close if $silent.defined }
+throws-like { $silent.header }, Exception, message => /'超时'/, 'silent proxy handshake has a deadline';
+done-testing;
